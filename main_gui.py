@@ -5,13 +5,16 @@
 """
 
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, filedialog
+import sqlite3
 import threading
+from datetime import datetime
 from database import StockDatabase
 from correlation_engine import CorrelationEngine
 from data_updater import DataUpdater
 from tpex_updater import TPEXUpdater
 from stock_list import get_sample_stocks
+import nq_min_k
 
 
 class CustomButton(tk.Frame):
@@ -88,13 +91,18 @@ class StockCorrelationApp:
         """初始化應用程式"""
         self.root = root
         self.root.title("台股相關性分析系統")
-        self.root.geometry("800x700")
+        self.root.geometry("1000x800")
 
         # 初始化資料庫
         self.db = StockDatabase()
         self.updater = DataUpdater(self.db)
         self.engine = CorrelationEngine(self.db, self.updater)
         self.tpex_updater = TPEXUpdater(self.db)
+
+        # NQ 分頁用：圖表畫布與目前資料
+        self.nq_canvas = None
+        self.nq_df = None
+        self.nq_interval = nq_min_k.DEFAULT_INTERVAL
 
         # 建立 UI
         self.create_widgets()
@@ -114,8 +122,36 @@ class StockCorrelationApp:
         )
         title_label.pack(pady=15)
 
+        # 分頁容器
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.pack(fill=tk.BOTH, expand=True)
+
+        corr_tab = tk.Frame(self.notebook)
+        nq_tab = tk.Frame(self.notebook)
+        self.notebook.add(corr_tab, text="相關性分析")
+        self.notebook.add(nq_tab, text="NQ 分K")
+
+        # 狀態列
+        self.status_label = tk.Label(
+            self.root,
+            text="就緒",
+            font=("Arial", 9),
+            bg="#ecf0f1",
+            anchor=tk.W,
+            padx=10
+        )
+        self.status_label.pack(side=tk.BOTTOM, fill=tk.X)
+
+        self._build_correlation_tab(corr_tab)
+        self._build_nq_tab(nq_tab)
+
+        # 啟動時預設顯示 NQ 分K 分頁
+        self.notebook.select(nq_tab)
+
+    def _build_correlation_tab(self, parent):
+        """建立『相關性分析』分頁"""
         # 主要內容區
-        main_frame = tk.Frame(self.root, padx=20, pady=20)
+        main_frame = tk.Frame(parent, padx=20, pady=20)
         main_frame.pack(fill=tk.BOTH, expand=True)
 
         # 查詢區
@@ -174,17 +210,311 @@ class StockCorrelationApp:
         )
         self.result_text.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
 
-        # 狀態列
-        self.status_label = tk.Label(
-            self.root,
-            text="就緒",
-            font=("Arial", 9),
-            bg="#ecf0f1",
-            anchor=tk.W,
-            padx=10
-        )
-        self.status_label.pack(side=tk.BOTTOM, fill=tk.X)
+    def _build_nq_tab(self, parent):
+        """建立『NQ 15分K』分頁"""
+        main_frame = tk.Frame(parent, padx=20, pady=20)
+        main_frame.pack(fill=tk.BOTH, expand=True)
 
+        # 查詢區
+        query_frame = tk.LabelFrame(main_frame, text="小那 (NQ) 15 分K 查詢",
+                                    padx=10, pady=10)
+        query_frame.pack(fill=tk.X, pady=(0, 10))
+
+        input_frame = tk.Frame(query_frame)
+        input_frame.pack(fill=tk.X, pady=5)
+
+        tk.Label(input_frame, text="交易日期:",
+                 font=("Arial", 11)).pack(side=tk.LEFT, padx=5)
+
+        self.nq_date_entry = tk.Entry(input_frame, font=("Arial", 11), width=12)
+        self.nq_date_entry.insert(0, datetime.now().strftime("%Y-%m-%d"))
+        self.nq_date_entry.pack(side=tk.LEFT, padx=5)
+
+        tk.Label(input_frame, text="週期:",
+                 font=("Arial", 11)).pack(side=tk.LEFT, padx=(15, 5))
+
+        self.nq_interval_combo = ttk.Combobox(
+            input_frame, font=("Arial", 11), width=8, state="readonly",
+            values=["1分K", "5分K", "15分K", "30分K", "60分K"],
+        )
+        self.nq_interval_combo.set("15分K")
+        self.nq_interval_combo.pack(side=tk.LEFT, padx=5)
+
+        tk.Label(input_frame, text="時區:",
+                 font=("Arial", 11)).pack(side=tk.LEFT, padx=(15, 5))
+
+        self.nq_tz_combo = ttk.Combobox(
+            input_frame, font=("Arial", 11), width=18, state="readonly",
+            values=["Asia/Taipei", "America/New_York", "America/Chicago", "UTC"],
+        )
+        self.nq_tz_combo.set("Asia/Taipei")
+        self.nq_tz_combo.pack(side=tk.LEFT, padx=5)
+
+        tk.Label(input_frame, text="(YYYY-MM-DD，近約60天)",
+                 font=("Arial", 9), fg="gray").pack(side=tk.LEFT, padx=5)
+
+        self.nq_fetch_btn = CustomButton(
+            input_frame,
+            text="抓取並繪圖",
+            command=self.fetch_nq_chart,
+            bg="#16a085",
+            fg="white",
+        )
+        self.nq_fetch_btn.pack(side=tk.LEFT, padx=10)
+
+        # 第二排：顯示時間區間（當地時區）
+        time_frame = tk.Frame(query_frame)
+        time_frame.pack(fill=tk.X, pady=5)
+
+        tk.Label(time_frame, text="時間區間:",
+                 font=("Arial", 11)).pack(side=tk.LEFT, padx=5)
+
+        self.nq_start_entry = tk.Entry(time_frame, font=("Arial", 11), width=7)
+        self.nq_start_entry.insert(0, nq_min_k.DEFAULT_START_TIME)
+        self.nq_start_entry.pack(side=tk.LEFT, padx=2)
+
+        tk.Label(time_frame, text="～", font=("Arial", 11)).pack(side=tk.LEFT)
+
+        self.nq_end_entry = tk.Entry(time_frame, font=("Arial", 11), width=7)
+        self.nq_end_entry.insert(0, nq_min_k.DEFAULT_END_TIME)
+        self.nq_end_entry.pack(side=tk.LEFT, padx=2)
+
+        self.nq_allday_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            time_frame, text="整日 (忽略區間)",
+            variable=self.nq_allday_var, font=("Arial", 10),
+        ).pack(side=tk.LEFT, padx=10)
+
+        tk.Label(time_frame, text="(HH:MM，當地時區，預設台灣晚上 7~11 點)",
+                 font=("Arial", 9), fg="gray").pack(side=tk.LEFT, padx=5)
+
+        # 第三排：顏色慣例與標註選項
+        option_frame = tk.Frame(query_frame)
+        option_frame.pack(fill=tk.X, pady=5)
+
+        tk.Label(option_frame, text="顏色慣例:",
+                 font=("Arial", 11)).pack(side=tk.LEFT, padx=5)
+
+        self.nq_color_combo = ttk.Combobox(
+            option_frame, font=("Arial", 11), width=20, state="readonly",
+            values=["台灣 (漲紅跌綠)", "國際 (漲綠跌紅)"],
+        )
+        self.nq_color_combo.set("台灣 (漲紅跌綠)")
+        self.nq_color_combo.pack(side=tk.LEFT, padx=5)
+
+        self.nq_annotate_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            option_frame, text="標註每根開/高/低/收 (亮橘色)",
+            variable=self.nq_annotate_var, font=("Arial", 10),
+        ).pack(side=tk.LEFT, padx=15)
+
+        self.nq_adjust_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            option_frame, text="自動避讓標籤 (adjustText，較慢)",
+            variable=self.nq_adjust_var, font=("Arial", 10),
+        ).pack(side=tk.LEFT, padx=5)
+
+        # 重畫鈕：改了顏色/標註後不必重抓，直接用現有資料重繪
+        self.nq_redraw_btn = CustomButton(
+            option_frame, text="套用設定重畫",
+            command=self.redraw_nq_chart, bg="#2c3e50", fg="white",
+        )
+        self.nq_redraw_btn.pack(side=tk.LEFT, padx=10)
+
+        # 匯出目前圖檔
+        self.nq_export_btn = CustomButton(
+            option_frame, text="匯出圖檔",
+            command=self.export_nq_chart, bg="#8e44ad", fg="white",
+        )
+        self.nq_export_btn.pack(side=tk.LEFT, padx=5)
+
+        # OHLC 摘要列
+        self.nq_summary_label = tk.Label(
+            main_frame, text="尚未查詢", font=("Courier New", 12),
+            anchor=tk.W, justify=tk.LEFT,
+        )
+        self.nq_summary_label.pack(fill=tk.X, pady=(0, 10))
+
+        # 圖表容器（可捲動：圖變寬時用捲軸左右/上下平移檢視）
+        chart_outer = tk.LabelFrame(main_frame, text="K 線圖", bg="#131722")
+        chart_outer.pack(fill=tk.BOTH, expand=True)
+
+        self.nq_scroll_canvas = tk.Canvas(chart_outer, bg="#131722",
+                                          highlightthickness=0)
+        nq_hbar = ttk.Scrollbar(chart_outer, orient=tk.HORIZONTAL,
+                                command=self.nq_scroll_canvas.xview)
+        nq_vbar = ttk.Scrollbar(chart_outer, orient=tk.VERTICAL,
+                                command=self.nq_scroll_canvas.yview)
+        self.nq_scroll_canvas.configure(xscrollcommand=nq_hbar.set,
+                                        yscrollcommand=nq_vbar.set)
+        nq_hbar.pack(side=tk.BOTTOM, fill=tk.X)
+        nq_vbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self.nq_scroll_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.nq_chart_frame = self.nq_scroll_canvas  # 圖表內嵌的母容器
+        self.nq_chart_window = None
+
+    def fetch_nq_chart(self):
+        """抓取 NQ K 線並在分頁中繪製 K 線圖"""
+        date_str = self.nq_date_entry.get().strip()
+        tz = self.nq_tz_combo.get().strip() or nq_min_k.DEFAULT_TZ
+        interval = self._nq_interval()
+        label = nq_min_k.interval_label(interval)
+
+        try:
+            datetime.strptime(date_str, "%Y-%m-%d")
+        except ValueError:
+            messagebox.showwarning("警告", "日期格式錯誤，請用 YYYY-MM-DD")
+            return
+
+        def fetch_thread():
+            try:
+                self.status_label.config(text=f"正在抓取 NQ {date_str} 的 {label}...")
+                self.root.update()
+
+                conn = sqlite3.connect(nq_min_k.DB_PATH)
+                nq_min_k.init_intraday_table(conn)
+                df = nq_min_k.fetch_intraday(date_str, tz, interval)
+                if df is None or df.empty:
+                    conn.close()
+                    self.status_label.config(text="查無資料")
+                    messagebox.showinfo(
+                        "查無資料",
+                        f"抓不到 {date_str} 的{label}資料。\n"
+                        "可能為週末/假日，或超過 yfinance 可取得的歷史範圍。",
+                    )
+                    return
+                n = nq_min_k.save_to_db(conn, df, interval)
+                conn.close()
+
+                self.nq_df = df
+                self.nq_interval = interval
+                self.root.after(0, lambda: self._render_nq_chart(df, date_str, tz, n))
+            except Exception as e:
+                self.status_label.config(text=f"抓取失敗: {e}")
+                self.root.after(0, lambda: messagebox.showerror("錯誤", f"抓取失敗: {e}"))
+            finally:
+                self.root.after(0, lambda: self.nq_fetch_btn.config_state(tk.NORMAL))
+
+        self.nq_fetch_btn.config_state(tk.DISABLED)
+        threading.Thread(target=fetch_thread, daemon=True).start()
+
+    def _nq_color_scheme(self):
+        """把下拉選單的顯示文字轉成 nq_min_k 用的 color_scheme 值。"""
+        return "western" if self.nq_color_combo.get().startswith("國際") else "taiwan"
+
+    def _nq_time_range(self):
+        """回傳要顯示的時間區間 (start, end)；勾選『整日』則回傳 ('','')。"""
+        if self.nq_allday_var.get():
+            return "", ""
+        return self.nq_start_entry.get().strip(), self.nq_end_entry.get().strip()
+
+    def _nq_interval(self):
+        """把週期下拉選單轉成 yfinance 代號，例如 '15分K'->'15m'。"""
+        text = self.nq_interval_combo.get()
+        for code, label in nq_min_k.SUPPORTED_INTERVALS.items():
+            if text == label:
+                return code
+        return nq_min_k.DEFAULT_INTERVAL
+
+    def redraw_nq_chart(self):
+        """用目前已抓的資料 + 最新顏色/標註設定重畫（不重新連網抓取）。"""
+        if self.nq_df is None:
+            messagebox.showinfo("提示", "請先按『抓取並繪圖』取得資料。")
+            return
+        date_str = self.nq_date_entry.get().strip()
+        tz = self.nq_tz_combo.get().strip() or nq_min_k.DEFAULT_TZ
+        self._render_nq_chart(self.nq_df, date_str, tz, saved_count=None)
+
+    def export_nq_chart(self):
+        """把目前畫面上的 K 線圖匯出成圖檔（PNG/PDF/SVG）。"""
+        if self.nq_canvas is None:
+            messagebox.showinfo("提示", "請先按『抓取並繪圖』產生圖表再匯出。")
+            return
+
+        date_str = self.nq_date_entry.get().strip()
+        k = nq_min_k.interval_short(self.nq_interval)   # 15K / 60K
+        default_name = f"NQ_{k}_{date_str}.png" if date_str else f"NQ_{k}.png"
+        path = filedialog.asksaveasfilename(
+            title="匯出圖檔",
+            initialfile=default_name,
+            defaultextension=".png",
+            filetypes=[("PNG 圖檔", "*.png"), ("PDF 文件", "*.pdf"),
+                       ("SVG 向量圖", "*.svg"), ("所有檔案", "*.*")],
+        )
+        if not path:   # 使用者取消
+            return
+
+        try:
+            self.nq_canvas.figure.savefig(
+                path, dpi=150, facecolor="#131722", bbox_inches="tight"
+            )
+            self.status_label.config(text=f"已匯出圖檔：{path}")
+            messagebox.showinfo("匯出完成", f"圖檔已存到：\n{path}")
+        except Exception as e:
+            self.status_label.config(text=f"匯出失敗: {e}")
+            messagebox.showerror("錯誤", f"匯出失敗: {e}")
+
+    def _render_nq_chart(self, df, date_str, tz, saved_count):
+        """把圖表畫到分頁（需在主執行緒呼叫）"""
+        from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+
+        # 依使用者選的時間區間過濾（self.nq_df 永遠是整日資料，僅顯示時篩選）
+        start, end = self._nq_time_range()
+        # 60分K 等週期一律顯示整日（忽略時間區間）
+        if nq_min_k.forces_all_day(self.nq_interval):
+            start, end = "", ""
+        if start and end:
+            try:
+                plot_df = nq_min_k.filter_time_range(df, start, end)
+            except Exception:
+                messagebox.showwarning("警告", "時間格式錯誤，請用 HH:MM，例如 19:00")
+                return
+            if plot_df is None or plot_df.empty:
+                self.status_label.config(text="此時間區間無資料")
+                messagebox.showinfo(
+                    "提示", f"時間區間 {start}～{end} 內沒有 K 棒，請放寬區間。")
+                return
+        else:
+            plot_df = df
+        df = plot_df
+
+        s = nq_min_k.day_ohlc(df)
+        rng = "整日" if not (start and end) else f"{start}～{end}"
+        self.nq_summary_label.config(
+            text=(f"{rng}  共 {s['bars']} 根  |  開 {s['open']:,.2f}   "
+                  f"高 {s['high']:,.2f}   低 {s['low']:,.2f}   "
+                  f"收 {s['close']:,.2f}")
+        )
+
+        # 移除舊圖
+        if self.nq_canvas is not None:
+            self.nq_canvas.get_tk_widget().destroy()
+            self.nq_canvas = None
+        if self.nq_chart_window is not None:
+            self.nq_scroll_canvas.delete(self.nq_chart_window)
+            self.nq_chart_window = None
+
+        fig = nq_min_k.build_figure(
+            df, date_str, tz,
+            color_scheme=self._nq_color_scheme(),
+            annotate=self.nq_annotate_var.get(),
+            use_adjust=self.nq_adjust_var.get(),
+            interval=self.nq_interval,
+        )
+        self.nq_canvas = FigureCanvasTkAgg(fig, master=self.nq_scroll_canvas)
+        self.nq_canvas.draw()
+        widget = self.nq_canvas.get_tk_widget()
+        # 把圖嵌進捲動畫布；圖比視窗寬/高時可用捲軸平移
+        self.nq_chart_window = self.nq_scroll_canvas.create_window(
+            (0, 0), window=widget, anchor="nw")
+        widget.update_idletasks()
+        self.nq_scroll_canvas.configure(
+            scrollregion=self.nq_scroll_canvas.bbox("all"))
+
+        if saved_count is None:
+            self.status_label.config(text="已套用新設定重畫")
+        else:
+            self.status_label.config(text=f"完成！已存入資料庫 {saved_count} 筆")
 
     def analyze_correlation(self):
         """分析股票相關性"""
