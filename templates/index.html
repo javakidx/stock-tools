@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Stock Tools — NQ 分K / 相關係數</title>
+  <style>
+    :root { --bg:#131722; --panel:#1e222d; --line:#2a2e39; --fg:#d1d4dc; --accent:#ff9800; }
+    * { box-sizing: border-box; }
+    body { margin:0; background:var(--bg); color:var(--fg);
+           font-family: "Microsoft JhengHei", "Segoe UI", system-ui, sans-serif; }
+    header { padding:14px 20px; border-bottom:1px solid var(--line); font-size:18px; font-weight:600; }
+    .tabs { display:flex; gap:4px; padding:10px 20px 0; }
+    .tab { padding:8px 16px; cursor:pointer; border:1px solid var(--line);
+           border-bottom:none; border-radius:6px 6px 0 0; background:var(--panel); }
+    .tab.active { background:var(--bg); color:var(--accent); font-weight:600; }
+    .panel { display:none; padding:18px 20px; }
+    .panel.active { display:block; }
+    .row { display:flex; flex-wrap:wrap; gap:12px; align-items:flex-end; margin-bottom:14px; }
+    label { display:block; font-size:12px; color:#9aa0aa; margin-bottom:4px; }
+    input, select { background:var(--panel); color:var(--fg); border:1px solid var(--line);
+                    border-radius:6px; padding:7px 9px; font-size:14px; }
+    input[type=checkbox] { width:16px; height:16px; }
+    button { background:var(--accent); color:#1a1a1a; border:none; border-radius:6px;
+             padding:8px 18px; font-size:14px; font-weight:600; cursor:pointer; }
+    button:hover { filter:brightness(1.08); }
+    .chart-wrap { overflow:auto; border:1px solid var(--line); border-radius:8px;
+                  background:var(--bg); max-height:78vh; }
+    .chart-wrap img { display:block; }
+    .hint { color:#9aa0aa; font-size:12px; margin-top:6px; }
+    table { border-collapse:collapse; margin-top:14px; min-width:420px; }
+    th, td { border:1px solid var(--line); padding:8px 14px; text-align:center; font-size:14px; }
+    th { background:var(--panel); }
+    .err { color:#ef5350; margin-top:10px; }
+    .check { display:flex; align-items:center; gap:6px; padding-bottom:7px; }
+  </style>
+</head>
+<body>
+  <header>📈 Stock Tools</header>
+
+  <div class="tabs">
+    <div class="tab active" data-tab="nq">NQ 分K</div>
+    <div class="tab" data-tab="corr">相關係數</div>
+  </div>
+
+  <!-- NQ 分K -->
+  <section class="panel active" id="panel-nq">
+    <div class="row">
+      <div>
+        <label>日期</label>
+        <input type="date" id="nq-date">
+      </div>
+      <div>
+        <label>週期</label>
+        <select id="nq-interval">
+          {% for code, name in intervals.items() %}
+          <option value="{{ code }}" {% if code == default_interval %}selected{% endif %}>{{ name }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div>
+        <label>起始 (HH:MM)</label>
+        <input type="text" id="nq-start" value="{{ default_start }}" size="6">
+      </div>
+      <div>
+        <label>結束 (HH:MM)</label>
+        <input type="text" id="nq-end" value="{{ default_end }}" size="6">
+      </div>
+      <div class="check"><input type="checkbox" id="nq-allday"><label style="margin:0">整日</label></div>
+      <div>
+        <label>顏色</label>
+        <select id="nq-colors">
+          <option value="taiwan" selected>台灣 (漲紅跌綠)</option>
+          <option value="western">國際 (漲綠跌紅)</option>
+        </select>
+      </div>
+      <button id="nq-go">繪製</button>
+    </div>
+    <div class="chart-wrap"><img id="nq-img" alt="輸入日期後按「繪製」"></div>
+    <div class="hint">資料來源 yfinance（NQ=F）。1m 約 7 天、5/15/30m 約 60 天、60m 約 730 天。</div>
+  </section>
+
+  <!-- 相關係數 -->
+  <section class="panel" id="panel-corr">
+    <div class="row">
+      <div><label>股票一</label><input type="text" id="c-s1" placeholder="例如 2330" size="10"></div>
+      <div><label>股票二</label><input type="text" id="c-s2" placeholder="例如 2317" size="10"></div>
+      <button id="c-go">計算</button>
+    </div>
+    <div id="c-result"></div>
+    <div class="hint">自動補上 .TW / .TWO 後綴；資料不足時會嘗試從 yfinance 抓取。</div>
+  </section>
+
+  <script>
+    // 分頁切換
+    document.querySelectorAll(".tab").forEach(t => t.onclick = () => {
+      document.querySelectorAll(".tab").forEach(x => x.classList.remove("active"));
+      document.querySelectorAll(".panel").forEach(x => x.classList.remove("active"));
+      t.classList.add("active");
+      document.getElementById("panel-" + t.dataset.tab).classList.add("active");
+    });
+
+    // 預設日期 = 今天
+    document.getElementById("nq-date").valueAsDate = new Date();
+
+    // NQ 繪製
+    document.getElementById("nq-go").onclick = () => {
+      const q = new URLSearchParams({
+        date: document.getElementById("nq-date").value,
+        interval: document.getElementById("nq-interval").value,
+        start: document.getElementById("nq-start").value,
+        end: document.getElementById("nq-end").value,
+        allday: document.getElementById("nq-allday").checked ? "1" : "0",
+        colors: document.getElementById("nq-colors").value,
+        _: Date.now(),  // 避免快取
+      });
+      document.getElementById("nq-img").src = "/nq.png?" + q.toString();
+    };
+
+    // 相關係數計算
+    document.getElementById("c-go").onclick = async () => {
+      const box = document.getElementById("c-result");
+      const s1 = document.getElementById("c-s1").value.trim();
+      const s2 = document.getElementById("c-s2").value.trim();
+      box.innerHTML = "計算中…";
+      try {
+        const r = await fetch("/api/correlation?" + new URLSearchParams({symbol1: s1, symbol2: s2}));
+        const d = await r.json();
+        if (!r.ok) { box.innerHTML = '<div class="err">' + (d.error || "錯誤") + "</div>"; return; }
+        box.innerHTML = `
+          <table>
+            <tr><th colspan="2">${d.symbol1} ${d.name1} × ${d.symbol2} ${d.name2}</th></tr>
+            <tr><th>週期</th><th>相關係數</th></tr>
+            <tr><td>120 日</td><td>${d.corr_120.toFixed(4)}（${d.strength_120}）</td></tr>
+            <tr><td>60 日</td><td>${d.corr_60.toFixed(4)}（${d.strength_60}）</td></tr>
+            <tr><td>20 日</td><td>${d.corr_20.toFixed(4)}（${d.strength_20}）</td></tr>
+          </table>`;
+      } catch (e) {
+        box.innerHTML = '<div class="err">請求失敗：' + e + "</div>";
+      }
+    };
+  </script>
+</body>
+</html>

@@ -106,6 +106,142 @@ db.close()
 "
 ```
 
+---
+
+## Web 應用程式（Flask）
+
+除了桌面 GUI，本專案另提供 Flask 版的網頁介面（`application.py`），可在本機執行，也可部署到 **AWS Elastic Beanstalk**。網頁版功能：
+
+- **NQ 分K**：輸入日期/週期（1/5/15/30/60 分K）/時間區間，後端用 mplfinance 繪圖並以 PNG 回傳。
+- **相關係數**：輸入兩檔股票代碼，回傳 120/60/20 日相關係數（JSON）。
+
+### 本機啟動
+
+```bash
+source .venv/bin/activate
+pip install -r requirements.txt    # 需含 flask / gunicorn / boto3
+
+# 方式一：開發伺服器（自動重載）
+python application.py
+#  → 開啟 http://localhost:5000
+
+# 方式二：用 gunicorn（與正式環境一致）
+gunicorn --workers 1 --threads 4 --timeout 120 --bind :8000 application:application
+#  → 開啟 http://localhost:8000
+```
+
+> 本機測試**不需要** S3。未設定環境變數 `S3_BUCKET` 時，S3 同步會自動略過（no-op），直接讀寫本機的 `stock_data.db`。
+
+### 本機測試 S3 同步（選用）
+
+若想在本機先驗證 S3 上傳/下載流程（需已設定好 AWS 憑證，例如 `aws configure` 或 `AWS_PROFILE`，且帳號對該 bucket 有讀寫權限）：
+
+```bash
+export S3_BUCKET=你的-bucket-名稱
+export AWS_REGION=ap-northeast-1          # 視 bucket 所在區域
+
+python s3_sync.py upload     # 把本機 stock_data.db 上傳到 S3
+python s3_sync.py download   # 從 S3 下載覆蓋本機（啟動時會自動做這步）
+```
+
+> ⚠️ 安全性：**任何 AWS 金鑰都不要寫進程式碼或 commit**。本機請用 `aws configure` / 環境變數；雲端請用 IAM instance role（見下方）。`stock_data.db` 已被 `.gitignore` 排除，不會進版控。
+
+---
+
+## 部署到 AWS Elastic Beanstalk
+
+### 架構：SQLite ↔ S3 同步
+
+Beanstalk 的 EC2 實例磁碟是**短暫的**（重新部署/縮容/故障時會消失）。本專案的做法是：
+
+```
+應用程式啟動  → s3_sync.download_db()  從 S3 下載 stock_data.db 到本機
+部署 / 停止前 → prestop hook → s3_sync.py upload  把一致快照上傳回 S3
+```
+
+- 一個 S3 物件即涵蓋所有資料（`stock_prices` + `intraday_prices`）。
+- 上傳前用 SQLite Online Backup API 做「一致快照」，避免上傳到寫入中的半成品。
+- 認證一律走 **IAM instance role**，程式內沒有任何金鑰。
+
+> 🔒 **重要限制：此模型只在「單一實例」下安全**。多實例會各自往同一個 S3 key 上傳、互相覆蓋資料。`.ebextensions/01_single_instance.config` 已把環境鎖成單一實例。若未來要多實例，請改用 RDS。
+
+### 部署相關檔案
+
+| 檔案 | 作用 |
+|------|------|
+| `application.py` | Flask 入口（Beanstalk 預設載入 `application:application`），啟動時下載 DB |
+| `s3_sync.py` | S3 上傳/下載（IAM role + 一致快照），含 `download`/`upload` CLI |
+| `Procfile` | 以 gunicorn 啟動（**1 worker** 配合單實例同步） |
+| `.platform/hooks/prestop/01_upload_db.sh` | 實例停止/部署前自動上傳 DB |
+| `.ebextensions/01_single_instance.config` | 鎖單一實例 + 非機密預設環境變數 |
+
+### 步驟 1：建立 S3 bucket
+
+在 AWS Console 或 CLI 建立一個 **private** bucket（建議開啟預設加密 SSE-S3）：
+
+```bash
+aws s3api create-bucket \
+  --bucket your-stock-tools-db \
+  --region ap-northeast-1 \
+  --create-bucket-configuration LocationConstraint=ap-northeast-1
+```
+
+### 步驟 2：給 EC2 instance profile S3 權限
+
+Beanstalk 預設的 EC2 角色為 `aws-elasticbeanstalk-ec2-role`。替它加上一段只針對本 bucket 的政策（最小權限）：
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": ["s3:GetObject", "s3:PutObject"],
+    "Resource": "arn:aws:s3:::your-stock-tools-db/*"
+  }]
+}
+```
+
+> 用 instance role 授權，**不需要**也**不應該**在環境變數放 AWS 金鑰。
+
+### 步驟 3：設定環境屬性
+
+只有 `S3_BUCKET` 一定要設（其餘已有預設值，見 `.ebextensions`）：
+
+| 環境變數 | 必填 | 預設 | 說明 |
+|----------|:----:|------|------|
+| `S3_BUCKET` | ✅ | （無） | 目標 bucket 名稱 |
+| `S3_DB_KEY` | | `stock_data.db` | S3 物件 key |
+| `DB_PATH` | | `stock_data.db` | 本機 DB 路徑 |
+| `S3_SSE` | | `AES256` | 伺服器端加密（空字串可停用） |
+
+可在 Console「組態 → 環境屬性」設定，或部署後用 CLI：
+
+```bash
+eb setenv S3_BUCKET=your-stock-tools-db
+```
+
+### 步驟 4：初始化並部署
+
+```bash
+pip install awsebcli            # 若尚未安裝 EB CLI
+
+eb init -p python-3.12 stock-tools --region ap-northeast-1
+eb create stock-tools-env       # 首次建立環境（會套用 .ebextensions 的單實例設定）
+eb setenv S3_BUCKET=your-stock-tools-db
+eb deploy                       # 之後每次更新都用這個
+eb open                         # 在瀏覽器開啟
+```
+
+### 步驟 5：驗證
+
+- 開啟 `https://<你的環境網址>/healthz` 應回傳 `{"status":"ok","s3_sync":true}`（`s3_sync:true` 代表已讀到 `S3_BUCKET`）。
+- 進首頁繪一張 NQ 分K，會把資料寫進本機 DB。
+- 執行 `eb deploy` 重新部署，觀察 prestop 會先上傳、新實例啟動會下載，資料即不會遺失。
+
+> 字型備註：AWS Linux 上沒有微軟正黑體，圖表中文標題會自動退回英文（K 線數字不受影響）。需要中文可把字型檔放進 repo 並加進 `nq_min_k.py` 的 `CJK_FONT_CANDIDATES`。
+
+---
+
 ## 專案結構
 
 ```
@@ -114,7 +250,12 @@ stock-tools/
 ├── README.md                # 本文件
 ├── requirements.txt         # Python 套件依賴
 │
-├── main_gui.py              # GUI 主程式（Tkinter）
+├── main_gui.py              # GUI 主程式（Tkinter，桌面版）
+│
+├── application.py           # Flask 入口（網頁版 / Beanstalk）
+├── s3_sync.py               # SQLite ↔ S3 同步（下載/上傳）
+├── nq_min_k.py              # NQ 分K 抓取、儲存與繪圖
+├── templates/index.html     # 網頁版前端頁面
 │
 ├── database.py              # SQLite 資料庫管理模組
 ├── stock_list.py            # 台股代碼清單模組
@@ -122,7 +263,11 @@ stock-tools/
 ├── correlation_engine.py    # 相關係數計算引擎
 ├── tpex_updater.py          # 櫃買中心資料更新模組
 │
-└── stock_data.db            # SQLite 資料庫檔案（自動產生）
+├── Procfile                 # gunicorn 啟動設定（Beanstalk）
+├── .ebextensions/           # Beanstalk 環境設定（鎖單一實例等）
+├── .platform/hooks/prestop/ # 部署/停止前上傳 DB 的鉤子
+│
+└── stock_data.db            # SQLite 資料庫檔案（自動產生，不進版控）
 ```
 
 ## 技術說明
@@ -274,4 +419,4 @@ python3 -c "from database import StockDatabase; from correlation_engine import C
 
 ---
 
-**最後更新：2025-12-31**
+**最後更新：2026-06-24**（新增 Flask 網頁版與 AWS Elastic Beanstalk 部署說明）
