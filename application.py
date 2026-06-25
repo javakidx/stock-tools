@@ -9,6 +9,7 @@ Flask 入口（AWS Elastic Beanstalk Python 平台預設載入 application:appli
 .platform/hooks/prestop 鉤子在實例停止前呼叫 s3_sync.upload_db()。
 """
 
+import atexit
 import io
 import os
 import sqlite3
@@ -25,15 +26,35 @@ from flask import (  # noqa: E402
 import nq_min_k  # noqa: E402
 import s3_sync   # noqa: E402
 
-# ── 啟動：先把資料庫從 S3 下載到本機 ────────────────────────────────
+# ── 啟動：先把資料庫從 S3 下載到本機，再啟動背景定時 flush ──────────
 # （Beanstalk 實例磁碟是短暫的，重新部署/縮容會消失，故每次啟動先還原）
 try:
     s3_sync.download_db()
 except Exception as exc:  # 下載失敗不阻擋啟動，退回本機/空資料庫
     print(f"[application] S3 下載失敗，改用本機資料庫：{exc}")
+# 背景定時把有變更的資料庫上傳到 S3（不在請求路徑上，故不影響回應時間）
+s3_sync.start_background_flush()
 
 application = Flask(__name__)
 app = application  # 慣用別名
+
+
+# ── 結束：做「最後一次 flush」──────────────────────────────────────
+# 背景定時 flush 已負責平時的上傳，這裡只在「自上次上傳後又有新資料」
+# (dirty)時補傳最後不到一個間隔的變更；若定時 flush 已傳過則為 no-op，
+# 不會重複上傳。本機 Ctrl+C(SIGINT)正常退出即觸發；gunicorn worker
+# 結束時亦會觸發。（雲端 Beanstalk 另有 prestop hook 作為保險。）
+def _upload_db_on_exit() -> None:
+    if not s3_sync.is_enabled():
+        return
+    try:
+        if s3_sync.flush_now_if_dirty():
+            print("[application] 結束前已上傳最後變更到 S3")
+    except Exception as exc:
+        print(f"[application] 結束上傳失敗：{exc}")
+
+
+atexit.register(_upload_db_on_exit)
 
 
 # ---------------------------------------------------------------------------
@@ -50,6 +71,7 @@ def _render_nq_figure(date_str, interval, start_time, end_time, color_scheme):
             if df.empty:
                 return None
             nq_min_k.save_to_db(conn, df, interval)
+            s3_sync.mark_dirty()   # 寫入了新資料：標記待背景 flush（不在此處上傳）
     finally:
         conn.close()
 
@@ -149,6 +171,7 @@ def api_correlation():
             result["strength_120"] = engine.format_correlation_strength(result["corr_120"])
             result["strength_60"] = engine.format_correlation_strength(result["corr_60"])
             result["strength_20"] = engine.format_correlation_strength(result["corr_20"])
+        s3_sync.mark_dirty()   # 計算過程可能抓取並寫入股價，標記待背景 flush
         return jsonify(result)
     except ValueError as exc:
         return jsonify(error=str(exc)), 404
@@ -163,5 +186,14 @@ def healthz():
 
 
 if __name__ == "__main__":
-    # 本機開發用；正式環境由 gunicorn 載入 application:application
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=True)
+    # 本機開發用；正式環境由 gunicorn 載入 application:application。
+    # SIGTERM(kill)預設不會觸發 atexit，這裡轉成正常退出，讓結束上傳也會跑。
+    import signal
+    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(SystemExit(0)))
+    # 關閉自動重載(use_reloader=False)：避免改檔重載時重複觸發結束上傳。
+    app.run(
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", 5000)),
+        debug=True,
+        use_reloader=False,
+    )

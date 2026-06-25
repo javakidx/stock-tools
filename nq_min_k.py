@@ -267,14 +267,8 @@ def _build_plot_kwargs(date_str: str, tz: str,
     """建立 mplfinance 繪圖參數（含深色風格與中文字型），供繪圖/內嵌共用。"""
     import mplfinance as mpf
 
-    k = interval_short(interval)   # 例如 15K / 60K
     cjk_font = _setup_cjk_font()
-    if cjk_font:
-        title = f"\nNQ (小那)  {k}  {date_str}  ({tz})"
-        ylabel = "價格"
-    else:
-        title = f"\nNQ  {k}  {date_str}  ({tz})"
-        ylabel = "Price"
+    ylabel = "價格" if cjk_font else "Price"
 
     up_color, down_color = get_candle_colors(color_scheme)
     market_colors = mpf.make_marketcolors(
@@ -303,7 +297,6 @@ def _build_plot_kwargs(date_str: str, tz: str,
         type="candle",
         style=style,
         volume=False,
-        title=title,
         ylabel=ylabel,
         datetime_format="%H:%M",
         xrotation=0,
@@ -312,6 +305,14 @@ def _build_plot_kwargs(date_str: str, tz: str,
         tight_layout=True,
         warn_too_much_data=10_000,
     )
+
+
+def _title_text(date_str: str, tz: str, interval: str) -> str:
+    """組出圖表標題文字（有中文字型才顯示「小那」）。"""
+    k = interval_short(interval)   # 例如 15K / 60K
+    if _setup_cjk_font():
+        return f"NQ (小那)  {k}  {date_str}  ({tz})"
+    return f"NQ  {k}  {date_str}  ({tz})"
 
 
 def _label_mod(interval: str) -> int:
@@ -454,6 +455,9 @@ def build_figure(df: pd.DataFrame, date_str: str, tz: str,
     fig, axes = mpf.plot(df, **kwargs, returnfig=True)
     # 依根數放大圖面寬度（標註前先定尺寸，adjustText 才能依正確座標避讓）
     fig.set_size_inches(*figure_size(len(df)), forward=True)
+    # 標題放在繪圖區左上方、字級縮小，且位於 K 棒區域上方，避免遮到 K 棒
+    axes[0].set_title(_title_text(date_str, tz, interval), loc="left",
+                      fontsize=9, color="#d1d4dc", pad=6)
     # 價格刻度左右兩側都顯示（TradingView 風格），方便對照
     axes[0].yaxis.set_tick_params(left=True, right=True,
                                   labelleft=True, labelright=True)

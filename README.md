@@ -164,11 +164,14 @@ Beanstalk 的 EC2 實例磁碟是**短暫的**（重新部署/縮容/故障時�
 
 ```
 應用程式啟動  → s3_sync.download_db()  從 S3 下載 stock_data.db 到本機
-部署 / 停止前 → prestop hook → s3_sync.py upload  把一致快照上傳回 S3
+執行期間      → 寫入 DB 後標記 dirty → 背景執行緒每 S3_FLUSH_INTERVAL 秒
+                有變更才上傳（不在請求路徑上，故不影響回應時間）
+部署 / 停止前 → prestop hook + 程序結束 flush  把最後變更上傳回 S3
 ```
 
 - 一個 S3 物件即涵蓋所有資料（`stock_prices` + `intraday_prices`）。
 - 上傳前用 SQLite Online Backup API 做「一致快照」，避免上傳到寫入中的半成品。
+- 持久化以**背景定時 flush** 為主力（預設每 30 分鐘、有變更才傳）；結束上傳只補最後不到一個間隔的變更，因此優雅關閉不掉資料、即使實例被強制回收也最多損失一個間隔。
 - 認證一律走 **IAM instance role**，程式內沒有任何金鑰。
 
 > 🔒 **重要限制：此模型只在「單一實例」下安全**。多實例會各自往同一個 S3 key 上傳、互相覆蓋資料。`.ebextensions/01_single_instance.config` 已把環境鎖成單一實例。若未來要多實例，請改用 RDS。
@@ -221,6 +224,7 @@ Beanstalk 預設的 EC2 角色為 `aws-elasticbeanstalk-ec2-role`。替它加上
 | `S3_DB_KEY` | | `stock_data.db` | S3 物件 key |
 | `DB_PATH` | | `stock_data.db` | 本機 DB 路徑 |
 | `S3_SSE` | | `AES256` | 伺服器端加密（空字串可停用） |
+| `S3_FLUSH_INTERVAL` | | `1800` | 背景定時上傳間隔（秒），預設 30 分鐘 |
 
 可在 Console「組態 → 環境屬性」設定，或部署後用 CLI：
 

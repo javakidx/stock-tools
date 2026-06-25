@@ -33,6 +33,11 @@
     th { background:var(--panel); }
     .err { color:#ef5350; margin-top:10px; }
     .check { display:flex; align-items:center; gap:6px; padding-bottom:7px; }
+    .status { font-size:14px; padding-bottom:8px; }
+    .status.loading { color:var(--accent); }
+    .status.fail { color:#ef5350; }
+    @keyframes blink { 50% { opacity:.4; } }
+    .status.loading { animation: blink 1s linear infinite; }
   </style>
 </head>
 <body>
@@ -75,6 +80,8 @@
         </select>
       </div>
       <button id="nq-go">繪製</button>
+      <button id="nq-export" disabled>匯出 PNG</button>
+      <span id="nq-status" class="status"></span>
     </div>
     <div class="chart-wrap"><img id="nq-img" alt="輸入日期後按「繪製」"></div>
     <div class="hint">資料來源 yfinance（NQ=F）。1m 約 7 天、5/15/30m 約 60 天、60m 約 730 天。</div>
@@ -104,17 +111,51 @@
     document.getElementById("nq-date").valueAsDate = new Date();
 
     // NQ 繪製
+    let lastChartName = null;   // 匯出時用的檔名（以繪製當下的條件命名）
     document.getElementById("nq-go").onclick = () => {
+      const date = document.getElementById("nq-date").value;
+      const interval = document.getElementById("nq-interval").value;
+      const intervalShort = interval.replace("m", "") + "K";  // 15m -> 15K
       const q = new URLSearchParams({
-        date: document.getElementById("nq-date").value,
-        interval: document.getElementById("nq-interval").value,
+        date: date,
+        interval: interval,
         start: document.getElementById("nq-start").value,
         end: document.getElementById("nq-end").value,
         allday: document.getElementById("nq-allday").checked ? "1" : "0",
         colors: document.getElementById("nq-colors").value,
         _: Date.now(),  // 避免快取
       });
-      document.getElementById("nq-img").src = "/nq.png?" + q.toString();
+      lastChartName = `NQ_${intervalShort}_${date}.png`;  // 例：NQ_15K_2026-05-29.png
+
+      const img = document.getElementById("nq-img");
+      const status = document.getElementById("nq-status");
+      const exportBtn = document.getElementById("nq-export");
+      // 繪製中提示（先綁事件再設 src，避免快取時來不及綁）
+      status.className = "status loading";
+      status.textContent = "⏳ 繪製中…";
+      exportBtn.disabled = true;
+      img.onload = () => {
+        status.className = "status";
+        status.textContent = "";
+        exportBtn.disabled = false;   // 圖出來才開放匯出
+      };
+      img.onerror = () => {
+        status.className = "status fail";
+        status.textContent = "⚠️ 繪製失敗或查無資料";
+      };
+      img.src = "/nq.png?" + q.toString();
+    };
+
+    // 匯出目前顯示的 K 線圖為 PNG（同源、瀏覽器已快取，直接下載）
+    document.getElementById("nq-export").onclick = () => {
+      const img = document.getElementById("nq-img");
+      if (!img.src || !lastChartName) { alert("請先按「繪製」產生圖表"); return; }
+      const a = document.createElement("a");
+      a.href = img.src;
+      a.download = lastChartName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
     };
 
     // 相關係數計算

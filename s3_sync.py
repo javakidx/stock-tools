@@ -24,10 +24,12 @@ import os
 import sqlite3
 import sys
 import tempfile
+import threading
 
 DEFAULT_DB_KEY = "stock_data.db"
 DEFAULT_DB_PATH = "stock_data.db"
 DEFAULT_SSE = "AES256"
+DEFAULT_FLUSH_INTERVAL = 1800   # 背景定時上傳間隔（秒）；預設 30 分鐘
 
 
 def _config():
@@ -130,12 +132,83 @@ def upload_db() -> bool:
         if cfg["sse"]:
             extra["ServerSideEncryption"] = cfg["sse"]
         client = _client()
-        client.upload_file(snap_path, cfg["bucket"], cfg["key"], ExtraArgs=extra)
+        # use_threads=False：在呼叫端執行緒同步上傳，不開執行緒池。
+        # 這讓「程序結束時(atexit)上傳」也能運作——此時直譯器已在關閉，
+        # 無法再排程新的執行緒(否則會 cannot schedule new futures)。
+        from boto3.s3.transfer import TransferConfig
+        client.upload_file(snap_path, cfg["bucket"], cfg["key"], ExtraArgs=extra,
+                           Config=TransferConfig(use_threads=False))
     finally:
         if os.path.exists(snap_path):
             os.remove(snap_path)
     print(f"[s3_sync] 已上傳 {db_path} 至 s3://{cfg['bucket']}/{cfg['key']}")
     return True
+
+
+# ---------------------------------------------------------------------------
+# 背景定時 flush：把「請求路徑上的上傳」改成非同步，避免拖慢使用者回應。
+#
+# 設計：請求寫入資料庫後呼叫 mark_dirty() 只設旗標（極快、不碰網路）；
+# 另一條背景執行緒每 interval 秒檢查一次，有 dirty 才上傳。如此使用者的
+# 回應時間完全不含 S3 上傳。應用程式結束時再用 flush_now_if_dirty() 做
+# 「最後一次 flush」，補上自上次定時上傳後不到一個間隔的新資料。
+# ---------------------------------------------------------------------------
+_dirty = threading.Event()
+_flush_stop = threading.Event()
+_flush_thread = None
+_flush_lock = threading.Lock()   # 確保同一時間只有一個上傳在進行
+
+
+def mark_dirty() -> None:
+    """標記資料庫有未上傳的變更（請求寫入 DB 後呼叫，極快）。"""
+    _dirty.set()
+
+
+def flush_now_if_dirty() -> bool:
+    """若有未上傳的變更則立即上傳一次；回傳是否實際上傳。
+
+    先清旗標再上傳：上傳期間若有新寫入會重新設 dirty，留待下次處理，
+    避免漏傳。上傳失敗則把 dirty 設回去，下個週期重試。
+    """
+    if not is_enabled() or not _dirty.is_set():
+        return False
+    with _flush_lock:
+        _dirty.clear()
+        try:
+            return upload_db()
+        except Exception as exc:           # 上傳失敗：保留 dirty 待重試
+            _dirty.set()
+            print(f"[s3_sync] 定時上傳失敗（將於下個週期重試）：{exc}")
+            return False
+
+
+def _flush_loop(interval: float) -> None:
+    # 用 Event.wait 當可中斷的 sleep；停止旗標一設立即醒來
+    while not _flush_stop.wait(interval):
+        flush_now_if_dirty()
+
+
+def start_background_flush(interval: float = None) -> bool:
+    """啟動背景定時 flush 執行緒（daemon）。未啟用 S3 時不啟動。"""
+    global _flush_thread
+    if not is_enabled():
+        return False
+    if _flush_thread is not None and _flush_thread.is_alive():
+        return True
+    if interval is None:
+        interval = float(os.environ.get("S3_FLUSH_INTERVAL", DEFAULT_FLUSH_INTERVAL))
+    _flush_stop.clear()
+    _flush_thread = threading.Thread(
+        target=_flush_loop, args=(interval,), name="s3-flush", daemon=True
+    )
+    _flush_thread.start()
+    print(f"[s3_sync] 背景定時 flush 已啟動（每 {interval:g} 秒，有變更才上傳）")
+    return True
+
+
+def stop_background_flush() -> None:
+    """停止背景 flush 執行緒（測試或手動關閉用）。"""
+    _flush_stop.set()
 
 
 def main(argv=None) -> int:

@@ -20,6 +20,10 @@ env/
 *.db
 *.db-journal
 
+# S3 同步暫存檔（快照/下載中繼，正常會自動清除，萬一殘留也不進版控）
+*.s3snap
+*.s3dl
+
 # IDE
 .vscode/
 .idea/
