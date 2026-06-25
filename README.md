@@ -136,15 +136,23 @@ gunicorn --workers 1 --threads 4 --timeout 120 --bind :8000 application:applicat
 
 若想在本機先驗證 S3 上傳/下載流程（需已設定好 AWS 憑證，例如 `aws configure` 或 `AWS_PROFILE`，且帳號對該 bucket 有讀寫權限）：
 
-```bash
-export S3_BUCKET=你的-bucket-名稱
-export AWS_REGION=ap-northeast-1          # 視 bucket 所在區域
+1. 複製範本並填入你的實際值（`.env.local` 已被 `.gitignore` 排除，不會進版控）：
 
-python s3_sync.py upload     # 把本機 stock_data.db 上傳到 S3
-python s3_sync.py download   # 從 S3 下載覆蓋本機（啟動時會自動做這步）
-```
+   ```bash
+   cp .env.example .env.local
+   # 編輯 .env.local，填入 S3_BUCKET、S3_DB_KEY、AWS_REGION
+   ```
 
-> ⚠️ 安全性：**任何 AWS 金鑰都不要寫進程式碼或 commit**。本機請用 `aws configure` / 環境變數；雲端請用 IAM instance role（見下方）。`stock_data.db` 已被 `.gitignore` 排除，不會進版控。
+2. 載入環境變數並執行：
+
+   ```bash
+   source .env.local
+
+   python s3_sync.py upload     # 把本機 stock_data.db 上傳到 S3
+   python s3_sync.py download   # 從 S3 下載覆蓋本機（啟動時會自動做這步）
+   ```
+
+> ⚠️ 安全性：bucket 名稱常含 AWS 帳號 ID，且金鑰更不可外洩，因此**實際值一律放在 gitignored 的 `.env.local`**，**不要**寫進程式碼、`README` 或任何會 commit 的檔案。本機憑證用 `aws configure`；雲端用 IAM instance role（見下方）。`stock_data.db` 與 `.env*` 均已被 `.gitignore` 排除。
 
 ---
 

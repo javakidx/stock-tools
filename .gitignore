@@ -11,6 +11,11 @@ venv/
 ENV/
 env/
 
+# 本機環境設定（含 bucket 名稱/帳號 ID/憑證，切勿進版控）
+.env
+.env.local
+.env.*.local
+
 # Database
 *.db
 *.db-journal
